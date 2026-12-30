@@ -49,6 +49,45 @@ def pick_phone(mobile, telephone):
     return str(telephone or '').strip()
 
 
+def pwdage_days(v):
+    """maxPwdAge → 密码有效天数。0/缺失/超大值 → None（永不过期）。
+    兼容 ldap3 两种形态：带 schema 查询返回 timedelta（如 timedelta(days=180)），
+    无 schema 时返回原始负整数（100ns tick）。"""
+    from datetime import timedelta as _td
+    if isinstance(v, _td):
+        days = round(abs(v.total_seconds()) / 86400)
+    else:
+        try:
+            raw = int(v)
+        except (TypeError, ValueError):
+            return None
+        if raw == 0:
+            return None
+        days = round(abs(raw) / 86400e7)  # 100ns → 天
+    if days <= 0 or days > 3650:  # AD"永不过期"哨兵值会算出超大天数
+        return None
+    return days
+
+
+def pwdlastset_dt(v):
+    """pwdLastSet → aware UTC datetime。0（下次登录强制改密）/解析失败返回 None。
+    兼容 ldap3 两种形态：带 schema 返回 tz-aware datetime；无 schema 返回 tick 整数。"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    if isinstance(v, _dt):
+        d = v if v.tzinfo else v.replace(tzinfo=_tz.utc)
+    else:
+        try:
+            ticks = int(v)
+        except (TypeError, ValueError):
+            return None
+        if ticks <= 0:
+            return None
+        d = _dt(1601, 1, 1, tzinfo=_tz.utc) + _td(seconds=ticks / 1e7)
+    if d.year <= 1601:  # tick=0 被 schema 转成 1601 日期 → 视为"强制改密"
+        return None
+    return d
+
+
 def pick_email(mail, upn):
     """取用户邮箱：mail（电子邮件属性）优先，为空回退 userPrincipalName（登录名）。
     两者通常同值，但部分账号创建时漏填 mail，只按 mail 搜索会"未找到用户"。"""
@@ -759,15 +798,7 @@ class LdapService:
         if not servers:
             return [], None
 
-        def _ticks_to_dt(ticks):
-            # 1601-01-01 起的 100ns → 本地日期字符串（仅展示用）
-            try:
-                from datetime import datetime, timedelta
-                return (datetime(1601, 1, 1) + timedelta(seconds=ticks / 1e7)).strftime('%Y-%m-%d')
-            except Exception:
-                return ''
-
-        import time
+        from datetime import datetime as _dt, timezone as _tz
         for protocol, host, port in servers:
             server_url = f"{protocol}://{host}:{port}"
             server = Server(server_url, get_info=ALL, tls=build_tls_context(), connect_timeout=10)
@@ -782,28 +813,22 @@ class LdapService:
                 conn.bind()
                 if not conn.bound:
                     raise LDAPException('绑定失败：%s' % conn.result)
-                # 域策略 maxPwdAge（负数 tick；0/缺失=永不过期）
+                # 域策略 maxPwdAge（ldap3 带 schema 时返回 timedelta，无 schema 时为负 tick 整数）
                 max_age_days = None
                 conn.search(search_base=domain.base_dn, search_filter='(objectClass=domain)',
                             search_scope='BASE', attributes=['maxPwdAge'])
                 if conn.entries:
-                    raw = conn.entries[0].maxPwdAge.value
                     try:
-                        raw = int(raw)
-                    except (TypeError, ValueError):
-                        raw = 0
-                    if raw < 0:
-                        max_age_days = round(-raw / 86400e7)  # 100ns → 天
-                        # AD 的"永不过期"哨兵值(INT64 最小值)会算出超大天数，归一为永不过期
-                        if max_age_days > 3650:
-                            max_age_days = None
-                # 全量启用用户
+                        max_age_days = pwdage_days(conn.entries[0].maxPwdAge.value)
+                    except Exception:
+                        max_age_days = None
+                # 全量启用用户（pwdLastSet 同样可能是 datetime 或 tick 整数）
                 conn.search(search_base=domain.base_dn,
                             search_filter='(&(objectClass=user)(objectCategory=person))',
                             search_scope=SUBTREE,
                             attributes=['sAMAccountName', 'displayName', 'mail',
                                         'pwdLastSet', 'userAccountControl'])
-                now_ticks = (time.time() + 11644473600) * 1e7  # unix epoch → 1601 epoch
+                now_utc = _dt.now(_tz.utc)
                 rows = []
                 for e in conn.entries:
                     try:
@@ -813,15 +838,16 @@ class LdapService:
                     if uac & 0x2:  # 禁用
                         continue
                     try:
-                        pls = int(e.pwdLastSet.value or 0)
+                        ls_dt = pwdlastset_dt(e.pwdLastSet.value)
                     except Exception:
-                        pls = 0
+                        ls_dt = None
                     if uac & 0x10000 or max_age_days is None:
                         status, days = 'never', None
-                    elif pls == 0:
-                        status, days = 'must_change', None
+                    elif ls_dt is None:
+                        status, days = 'must_change', None  # pwdLastSet=0：下次登录强制改密
                     else:
-                        days = round((pls + (-max_age_days * 86400e7) - now_ticks) / 86400e7)
+                        from datetime import timedelta as _td
+                        days = round((ls_dt + _td(days=max_age_days) - now_utc).total_seconds() / 86400)
                         if days < 0:
                             status = 'expired'
                         elif days <= 14:
@@ -835,7 +861,7 @@ class LdapService:
                         'name': str(e.displayName.value or ''),
                         'email': str(e.mail.value or ''),
                         'days_left': days,
-                        'last_set': _ticks_to_dt(pls) if pls > 0 else '',
+                        'last_set': ls_dt.astimezone().strftime('%Y-%m-%d') if ls_dt else '',
                         'status': status,
                     })
                 rows.sort(key=lambda r: (r['days_left'] is None, r['days_left'] if r['days_left'] is not None else 0))
