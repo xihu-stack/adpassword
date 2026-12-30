@@ -56,13 +56,15 @@ bash deploy_linux.sh prod
 - 管理后台：http://服务器IP:5000/login → **`admin` / `admin`**
 
 ### 服务管理
-| 操作 | 命令 |
-|---|---|
-| 查状态 | `bash deploy_linux.sh status` |
-| 停止 | `bash deploy_linux.sh stop` |
-| 重启 | 重新运行 `bash deploy_linux.sh prod`（自动停旧起新） |
-| 查日志 | `tail -f backend/logs/app.log` |
-| 换端口 | `SYSTEM_PORT=5001 bash deploy_linux.sh prod` |
+> ⚠️ **服务器已安装 systemd（服务名 `ad-password`）后，请只用 systemd 管理服务**，不要再跑 `deploy_linux.sh prod`（两者会抢 5000 端口）。发版流程 = 更新代码 → `systemctl restart ad-password`。
+
+| 操作 | systemd 方式（生产） | deploy 脚本方式（未装 systemd 时） |
+|---|---|---|
+| 查状态 | `systemctl status ad-password` | `bash deploy_linux.sh status` |
+| 停止 | `systemctl stop ad-password` | `bash deploy_linux.sh stop` |
+| 重启（发版后） | `systemctl restart ad-password` | 重跑 `bash deploy_linux.sh prod` |
+| 查日志 | `tail -f backend/logs/app.log` | 同左 |
+| 换端口 | 改 unit 文件 `-b` 参数后 daemon-reload+restart | `SYSTEM_PORT=5001 bash deploy_linux.sh prod` |
 
 ### HTTPS（WAF）
 服务器跑 HTTP:5000，WAF 回源并挂证书。防火墙把 5000 限制为只允许 WAF + 内网 IP。`.env` 设 `HTTPS_ENABLED=false`（同时支持 HTTP 直连 + WAF HTTPS）。

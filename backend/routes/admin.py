@@ -3431,20 +3431,24 @@ sudo systemctl enable --now ad-password-manager</code></pre>
                 <!-- ================= 3 服务管理 ================= -->
                 <div class="card" id="c3">
                     <h2>3️⃣ 服务管理（启停 / 状态 / 日志）</h2>
-                    <h3>3.1 deploy 脚本方式（默认部署）</h3>
+                    <h3>3.1 systemd 方式（⚠️ 生产当前使用此方式，服务名 ad-password）</h3>
+                    <table>
+                        <tr><th>操作</th><th>命令</th></tr>
+                        <tr><td>查看状态</td><td><code>systemctl status ad-password</code></td></tr>
+                        <tr><td>重启服务（发版后）</td><td><code>systemctl restart ad-password</code></td></tr>
+                        <tr><td>停止 / 启动</td><td><code>systemctl stop|start ad-password</code></td></tr>
+                        <tr><td>开机自启</td><td>已配置 <code>WantedBy=multi-user.target</code>，崩溃自动拉起（Restart=always）</td></tr>
+                        <tr><td>查看实时日志</td><td><code>journalctl -u ad-password -f</code>（应用日志仍以 <code>tail -f backend/logs/app.log</code> 为主）</td></tr>
+                    </table>
+                    <div class="warn">⚠️ 装了 systemd 后<b>不要再用 <code>deploy_linux.sh prod</code> 重启</b>：脚本会杀进程又 nohup 起新进程，与 systemd 抢 5000 端口互相打架（报"端口被占用"）。发版流程 = 更新代码 → <code>systemctl restart ad-password</code>。</div>
+                    <h3>3.2 deploy 脚本方式（未装 systemd 时）</h3>
                     <table>
                         <tr><th>操作</th><th>命令</th></tr>
                         <tr><td>查看状态</td><td><code>bash deploy_linux.sh status</code></td></tr>
                         <tr><td>停止服务</td><td><code>bash deploy_linux.sh stop</code></td></tr>
                         <tr><td>重启服务</td><td>重新执行 <code>bash deploy_linux.sh prod</code>（自动停旧起新）</td></tr>
                         <tr><td>查看进程 PID</td><td><code>cat backend/.app.pid</code></td></tr>
-                        <tr><td>查看实时日志</td><td><code>tail -f backend/logs/app.log</code></td></tr>
                     </table>
-                    <h3>3.2 systemd 方式（安装后）</h3>
-                    <pre><code>sudo systemctl start|stop|restart ad-password-manager   # 启动/停止/重启
-sudo systemctl status ad-password-manager              # 状态
-sudo journalctl -u ad-password-manager -f              # 实时日志
-sudo journalctl -u ad-password-manager -n 100          # 最近 100 行</code></pre>
                     <h3>3.3 日志说明</h3>
                     <ul>
                         <li>应用日志：<code>backend/logs/app.log</code>，自动轮转（单文件 10MB，保留 5 份），包含请求日志、LDAP 改密诊断、审计事件等；</li>
