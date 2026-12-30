@@ -794,6 +794,9 @@ class LdapService:
                         raw = 0
                     if raw < 0:
                         max_age_days = round(-raw / 86400e7)  # 100ns → 天
+                        # AD 的"永不过期"哨兵值(INT64 最小值)会算出超大天数，归一为永不过期
+                        if max_age_days > 3650:
+                            max_age_days = None
                 # 全量启用用户
                 conn.search(search_base=domain.base_dn,
                             search_filter='(&(objectClass=user)(objectCategory=person))',
