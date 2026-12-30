@@ -2514,7 +2514,7 @@ def change_password_page():
         admin = User.query.get(session.get('user_id'))
         if not admin or not admin.password_hash:
             msg, msg_cls = '账号异常，请联系系统管理员', 'err'
-        elif not _bcrypt.checkpw(current.encode('utf-8'), admin.password_hash.encode('utf-8')):
+        elif not _bcrypt.checkpw((current or '')[:72].encode('utf-8'), admin.password_hash.encode('utf-8')):
             msg, msg_cls = '当前密码错误', 'err'
         elif new != confirm:
             msg, msg_cls = '两次输入的新密码不一致', 'err'

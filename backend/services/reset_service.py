@@ -282,7 +282,8 @@ class ResetService:
             rec.is_used = True
             db.session.commit()
             return False, '错误次数过多，请重新获取验证码'
-        if not bcrypt.checkpw((code or '').encode('utf-8'), rec.code.encode('utf-8')):
+        # bcrypt 5.x 对 >72 字节输入抛 ValueError（路由层已限 20 位，这里再防御截断）
+        if not bcrypt.checkpw((code or '')[:20].encode('utf-8'), rec.code.encode('utf-8')):
             rec.fail_count += 1
             db.session.commit()
             remaining = MAX_FAIL_COUNT - rec.fail_count

@@ -83,6 +83,14 @@ def test_verify_code_non_string_is_400_not_500(anon_client):
     assert c.post('/reset/verify-code', json={'code': d['demo_code']}).get_json()['success']
 
 
+def test_verify_code_oversized_is_400_not_500(anon_client):
+    """超长验证码应 400——bcrypt 5.x 对 >72 字节输入抛 ValueError 会把接口打成 500"""
+    c = anon_client
+    c.post('/reset/verify-identity', json={'email': 'demo@demo.com', 'phone': '13800000000'}).get_json()
+    r = c.post('/reset/verify-code', json={'code': '1' * 100})
+    assert r.status_code == 400, r.status_code
+
+
 def test_cleanup_expired_safe(app):
     from services.reset_service import ResetService
     with app.app_context():

@@ -235,7 +235,8 @@ def authenticate():
             # 验证密码 (使用 bcrypt)
             import bcrypt
             try:
-                if bcrypt.checkpw(password.encode('utf-8'), admin_user.password_hash.encode('utf-8')):
+                # bcrypt 5.x 对 >72 字节输入抛 ValueError；截断后比对（与库内行为一致）
+                if bcrypt.checkpw((password or '')[:72].encode('utf-8'), admin_user.password_hash.encode('utf-8')):
                     # 认证成功 — 清除失败计数
                     print(f'[本地认证] ✅ admin 账户认证成功')
                     if rl:

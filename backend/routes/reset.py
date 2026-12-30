@@ -116,9 +116,12 @@ def verify_code():
         return _fail('会话已过期，请重新开始', 1), 400
     data = request.get_json(silent=True) or {}
     code = data.get('code')
-    # 类型兜底：非字符串（如 JSON 传数字）直接 400，不进入 bcrypt 比对也不消耗验证码
+    # 类型/长度兜底：非字符串直接 400 不消耗验证码；超长截断前 20 位
+    # （验证码恒为 6 位数字；bcrypt 5.x 对 >72 字节输入抛 ValueError 会变 500）
     if not isinstance(code, str) or not code:
         return _fail('请输入验证码', 3), 400
+    if len(code) > 20:
+        return _fail('验证码格式不正确', 3), 400
     svc = ResetService()
     ok, msg = svc.verify_sms_code(session.get('reset_phone'), code)
     if not ok:
