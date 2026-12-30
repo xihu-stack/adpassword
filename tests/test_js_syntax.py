@@ -25,9 +25,11 @@ PAGES = [
     ('security', '/admin/security'),
     ('vault', '/admin/vault'),
     ('change_password', '/admin/change-password'),
+    ('expiry', '/admin/expiry'),
     ('manual', '/admin/manual'),
     ('login', '/login'),
     ('reset', '/reset'),
+    ('change', '/change'),
 ]
 
 
@@ -35,7 +37,7 @@ def test_all_inline_scripts_valid_syntax(admin_client, anon_client, tmp_path):
     checked = 0
     errors = []
     for name, url in PAGES:
-        c = anon_client if url in ('/login', '/reset') else admin_client
+        c = anon_client if url in ('/login', '/reset', '/change') else admin_client
         r = c.get(url)
         assert r.status_code == 200, (name, r.status_code)
         for i, js in enumerate(s for s in SCRIPT_RE.findall(r.get_data(as_text=True)) if s.strip()):

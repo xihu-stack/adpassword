@@ -213,6 +213,10 @@ def dashboard():
                     <div class="menu-icon">🔑</div>
                     <div class="menu-title">修改密码</div>
                 </a>
+                <a href="/admin/expiry" class="menu-item">
+                    <div class="menu-icon">⏳</div>
+                    <div class="menu-title">到期名单</div>
+                </a>
                 <a href="/reset" class="menu-item">
                     <div class="menu-icon">🏠</div>
                     <div class="menu-title">重置页</div>
@@ -3080,6 +3084,181 @@ def update_credential_notes():
     return jsonify({'success': True, 'data': cleaned})
 
 
+@admin_bp.route('/expiry')
+@admin_required
+def expiry_page():
+    """密码到期名单：读 AD pwdLastSet+maxPwdAge，按剩余天数排序，便于 IT 提前催办。"""
+    username = session.get('username', '管理员')
+    html = '''
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>密码到期名单 - 华深智药</title>
+        <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+        <link rel="alternate icon" type="image/png" href="{{ url_for('static', filename='favicon.png') }}">
+        <style>
+            * { margin:0; padding:0; box-sizing:border-box; }
+            body { font-family:'Microsoft YaHei',Arial,sans-serif; background:#f5f7fa; }
+            .header { background:linear-gradient(135deg,#15376b 0%,#1f5fa8 100%); color:#fff; padding:20px 40px; display:flex; justify-content:space-between; align-items:center; }
+            .header h1 { font-size:22px; }
+            .logout-btn { background:rgba(255,255,255,.2); color:#fff; border:none; padding:8px 16px; border-radius:4px; cursor:pointer; text-decoration:none; }
+            .container { max-width:1100px; margin:0 auto; padding:30px; }
+            .back-btn { display:inline-block; margin-bottom:20px; padding:8px 20px; background:#fff; color:#15376b; text-decoration:none; border-radius:4px; }
+            .card { background:#fff; border-radius:10px; padding:24px 30px; box-shadow:0 2px 10px rgba(0,0,0,.05); margin-bottom:20px; }
+            .card h2 { color:#333; margin-bottom:8px; font-size:18px; }
+            .desc { color:#666; font-size:13px; line-height:1.8; margin-bottom:14px; }
+            .stats { display:flex; gap:14px; flex-wrap:wrap; margin:10px 0 4px; }
+            .stat { flex:1; min-width:130px; background:#f8faff; border:1px solid #e6eef9; border-radius:8px; padding:12px 16px; text-align:center; }
+            .stat .num { font-size:24px; font-weight:700; }
+            .stat .lbl { font-size:12px; color:#8a94a6; margin-top:2px; }
+            .n-red { color:#F56C6C; } .n-org { color:#E6A23C; } .n-blu { color:#409EFF; } .n-grn { color:#67C23A; }
+            .toolbar { display:flex; gap:10px; margin:14px 0; flex-wrap:wrap; align-items:center; }
+            .toolbar input { flex:1; min-width:200px; padding:9px 12px; border:1px solid #ddd; border-radius:6px; font-size:13px; }
+            .fbtn { padding:8px 16px; border:1px solid #d9e5f5; background:#fff; color:#15376b; border-radius:6px; cursor:pointer; font-size:13px; }
+            .fbtn.active { background:#15376b; color:#fff; }
+            table { width:100%; border-collapse:collapse; font-size:13px; }
+            th { background:#f0f6ff; color:#15376b; font-weight:600; }
+            th, td { padding:9px 12px; border:1px solid #e6eef9; text-align:left; word-break:break-all; }
+            .empty { color:#999; text-align:center; padding:24px; }
+            .badge { display:inline-block; padding:2px 10px; border-radius:10px; font-size:12px; white-space:nowrap; }
+            .b-expired { background:#fef0f0; color:#F56C6C; }
+            .b-must { background:#fef0f0; color:#d03030; }
+            .b-soon { background:#fdf6ec; color:#E6A23C; }
+            .b-warn { background:#ecf5ff; color:#409EFF; }
+            .b-ok { background:#f0f9eb; color:#67C23A; }
+            .b-never { background:#f4f4f5; color:#909399; }
+            .msg { font-size:13px; padding:11px 13px; border-radius:6px; margin-bottom:14px; display:none; word-break:break-all; }
+            .msg.err { background:#fef0f0; color:#f56c6c; display:block; }
+            .tip { background:#fdf6ec; border-left:4px solid #E6A23C; padding:12px 16px; border-radius:0 6px 6px 0; font-size:12.5px; line-height:1.8; color:#8a6d3b; }
+        </style>
+    </head>
+    <body>
+<script>const CSRF_TOKEN="{{ csrf_token() }}";(function(){var f=window.fetch;window.fetch=function(u,o){o=o||{};o.headers=o.headers||{};if(!o.headers['X-CSRFToken']){o.headers['X-CSRFToken']=CSRF_TOKEN;}return f(u,o);};})();</script>
+        <div class="header">
+            <div style="display:flex;align-items:center;gap:12px;">
+                <img src="{{ url_for('static', filename='logo.png') }}" alt="华深智药" style="height:30px;filter:drop-shadow(0 1px 4px rgba(0,0,0,.25));">
+                <h1>⏳ 密码到期名单</h1>
+            </div>
+            <div>
+                <span style="margin-right:15px;">{{ username }}</span>
+                <a href="/logout" class="logout-btn">退出登录</a>
+            </div>
+        </div>
+        <div class="container">
+            <a href="/admin/dashboard" class="back-btn">← 返回管理后台</a>
+            <div class="card">
+                <h2>域密码策略概览</h2>
+                <p class="desc">数据实时读取自域控（pwdLastSet + 域策略 maxPwdAge），仅含启用账号。可用于到期前催办：让员工访问 <a href="/change" style="color:#1f5fa8">/change 修改密码页</a> 自助换新（记得旧密码）；已过期/忘记密码的走 <a href="/reset" style="color:#1f5fa8">/reset 短信重置</a>。</p>
+                <div class="msg err" id="msg"></div>
+                <div class="stats">
+                    <div class="stat"><div class="num n-red" id="nExpired">-</div><div class="lbl">已过期</div></div>
+                    <div class="stat"><div class="num n-org" id="nSoon">-</div><div class="lbl">14 天内到期</div></div>
+                    <div class="stat"><div class="num n-blu" id="nWarn">-</div><div class="lbl">30 天内到期</div></div>
+                    <div class="stat"><div class="num n-grn" id="nOk">-</div><div class="lbl">30 天以上</div></div>
+                </div>
+                <p class="desc" id="policyLine" style="margin-top:10px;"></p>
+            </div>
+            <div class="card">
+                <h2>账号明细</h2>
+                <div class="toolbar">
+                    <input id="q" placeholder="搜索账号 / 姓名 / 邮箱">
+                    <button class="fbtn active" data-f="all" onclick="setFilter(this)">全部</button>
+                    <button class="fbtn" data-f="expired" onclick="setFilter(this)">已过期</button>
+                    <button class="fbtn" data-f="soon" onclick="setFilter(this)">14天内</button>
+                    <button class="fbtn" data-f="warn" onclick="setFilter(this)">30天内</button>
+                </div>
+                <table>
+                    <thead><tr><th>账号</th><th>姓名</th><th>邮箱</th><th>上次改密</th><th>剩余</th><th>状态</th></tr></thead>
+                    <tbody id="tbody"><tr><td colspan="6" class="empty">加载中...</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+        <script>
+            var ROWS = [], FILTER = 'all';
+            var BADGE = { expired:['b-expired','已过期'], must_change:['b-must','需强制改密'], soon:['b-soon','临期'], warn:['b-warn','关注'], ok:['b-ok','正常'], never:['b-never','永不过期'] };
+            function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+            function setFilter(btn){
+                document.querySelectorAll('.fbtn').forEach(function(b){ b.classList.remove('active'); });
+                btn.classList.add('active');
+                FILTER = btn.getAttribute('data-f');
+                render();
+            }
+            function daysText(r){
+                if (r.status === 'never') return '—';
+                if (r.status === 'must_change') return '—';
+                if (r.days_left === null || r.days_left === undefined) return '—';
+                return r.days_left < 0 ? ('过期 ' + Math.abs(r.days_left) + ' 天') : (r.days_left + ' 天');
+            }
+            function render(){
+                var q = document.getElementById('q').value.trim().toLowerCase();
+                var rows = ROWS.filter(function(r){
+                    if (FILTER !== 'all' && r.status !== FILTER) return false;
+                    if (q && (r.account + r.name + r.email).toLowerCase().indexOf(q) < 0) return false;
+                    return true;
+                });
+                var tb = document.getElementById('tbody');
+                if (!rows.length){ tb.innerHTML = '<tr><td colspan="6" class="empty">暂无数据</td></tr>'; return; }
+                tb.innerHTML = rows.map(function(r){
+                    var b = BADGE[r.status] || BADGE.ok;
+                    return '<tr><td>' + esc(r.account) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.email) +
+                        '</td><td>' + esc(r.last_set || '—') + '</td><td>' + esc(daysText(r)) +
+                        '</td><td><span class="badge ' + b[0] + '">' + b[1] + '</span></td></tr>';
+                }).join('');
+            }
+            document.getElementById('q').addEventListener('input', render);
+            document.addEventListener('DOMContentLoaded', function(){
+                fetch('/admin/api/password-expiry').then(function(r){ return r.json(); }).then(function(d){
+                    if (!d.success){ document.getElementById('msg').textContent = d.message || '读取失败'; return; }
+                    ROWS = d.rows || [];
+                    document.getElementById('nExpired').textContent = ROWS.filter(function(r){ return r.status==='expired'; }).length;
+                    document.getElementById('nSoon').textContent = ROWS.filter(function(r){ return r.status==='soon'; }).length;
+                    document.getElementById('nWarn').textContent = ROWS.filter(function(r){ return r.status==='warn'; }).length;
+                    document.getElementById('nOk').textContent = ROWS.filter(function(r){ return r.status==='ok'; }).length;
+                    document.getElementById('policyLine').innerHTML = d.max_age_days
+                        ? '域密码有效期：<b>' + d.max_age_days + ' 天</b>（到期前请提醒员工自助改密）'
+                        : '当前域策略：<b>密码永不过期</b>（列表仅作台账参考）';
+                    render();
+                }).catch(function(){ document.getElementById('msg').textContent = '网络异常，请刷新重试'; });
+            });
+        </script>
+    </body>
+    </html>
+    '''
+    return render_template_string(html, username=username)
+
+
+@admin_bp.route('/api/password-expiry')
+@admin_required
+def get_password_expiry():
+    """密码到期名单 API：实时读 AD。DEMO 模式返回样例数据。"""
+    if current_app.config.get('DEMO_MODE'):
+        rows = [
+            {'account': 'alpha', 'name': '演示·艾法', 'email': 'alpha@demo.com',
+             'days_left': -3, 'last_set': '2026-07-01', 'status': 'expired'},
+            {'account': 'bravo', 'name': '演示·布拉沃', 'email': 'bravo@demo.com',
+             'days_left': 5, 'last_set': '2026-07-10', 'status': 'soon'},
+            {'account': 'charlie', 'name': '演示·查理', 'email': 'charlie@demo.com',
+             'days_left': 25, 'last_set': '2026-07-30', 'status': 'warn'},
+            {'account': 'delta', 'name': '演示·德尔塔', 'email': 'delta@demo.com',
+             'days_left': 120, 'last_set': '2026-10-20', 'status': 'ok'},
+            {'account': 'svc-demo', 'name': '演示服务号', 'email': '',
+             'days_left': None, 'last_set': '', 'status': 'never'},
+        ]
+        return jsonify({'success': True, 'rows': rows, 'max_age_days': 180})
+    from models.models import Domain
+    domain = Domain.query.filter_by(is_active=True).order_by(Domain.id).first()
+    if not domain:
+        return jsonify({'success': False, 'message': '未配置域，请先在域配置中添加'}), 200
+    try:
+        rows, max_age_days = LdapService.password_expiry_list(domain)
+        return jsonify({'success': True, 'rows': rows, 'max_age_days': max_age_days})
+    except Exception as e:
+        current_app.logger.error('到期名单读取失败: %s', e)
+        return jsonify({'success': False, 'message': '读取域控数据失败，请检查域配置/连接'}), 200
+
+
 @admin_bp.route('/manual')
 @admin_required
 def manual_page():
@@ -3177,6 +3356,7 @@ def manual_page():
                     <a href="#c4-5">4.5 修改管理员密码</a>
                     <a href="#c4-6">4.6 访问控制（IP 白名单）</a>
                     <a href="#c4-7">4.7 密码备忘与凭据找回</a>
+                    <a href="#c4-8">4.8 到期改密与到期名单</a>
                 </div>
                 <a href="#c5">5. 用户自助重置流程</a>
                 <a href="#c6">6. 配置项说明（.env）</a>
@@ -3337,6 +3517,15 @@ ps aux | grep gunicorn                    # 查看进程</code></pre>
                         <tr><td>WAF / 服务器 / 云控制台等外部凭据</td><td>【📒 密码备忘】页（加密）</td><td>登录后台 → 密码备忘 → 显示/复制</td></tr>
                     </table>
                     <div class="warn">⚠️ 密码备忘的加密密钥与服务器同存，只防"忘记"不防服务器被攻破；最高敏感凭据建议用专业密码管理器。更换 SECRET_ENCRYPTION_KEY 前请先抄录备忘内容。</div>
+                    <h3 id="c4-8" style="margin-top:22px;">4.8 ⏳ 到期改密与到期名单（/change · /admin/expiry）</h3>
+                    <p><b>两条自助路径的分工</b>：员工<b>记得旧密码</b>（如收到 180 天到期提醒想换密码）→ 访问公开页 <code>/change</code>，输当前密码+新密码一步完成（AD 标准用户自改，遵循最短密码期/密码历史策略，不消耗短信）；<b>已过期或忘记密码</b> → <code>/reset</code> 短信重置（改密页检测到旧密码过期会自动引导过去）。</p>
+                    <table>
+                        <tr><th>项目</th><th>说明</th></tr>
+                        <tr><td>到期名单</td><td>【⏳ 到期名单】页实时读 AD（pwdLastSet + 域策略 maxPwdAge），按剩余天数排序，可筛"已过期/14天内/30天内"，便于 IT 催办</td></tr>
+                        <tr><td>改密防爆破</td><td>每账号失败 3 次锁 15 分钟（刻意低于 AD 默认锁定阈值，避免把域账号锁死）；每 IP 失败 10 次锁 30 分钟</td></tr>
+                        <tr><td>保护名单</td><td>与重置共用同一份保护名单，admin/Administrator 等同样不可在此改密</td></tr>
+                        <tr><td>审计事件</td><td>password_change_ok / password_change_old_wrong / password_change_expired / password_change_failed</td></tr>
+                    </table>
                 </div>
 
                 <!-- ================= 5 用户流程 ================= -->

@@ -674,6 +674,181 @@ class LdapService:
             return False, f'密码修改失败：{str(e)}'
 
     @staticmethod
+    def user_change_password(domain, user_dn, old_password, new_password):
+        """用户自改密码（AD 标准流程）：以用户本人身份绑定，unicodePwd 删除旧值+添加新值。
+        与管理员重置的区别：遵循最短密码期/密码历史等域策略，DC 侧审计为用户发起。
+        返回 (ok, message, code)。code ∈ {None,'expired','must_change','wrong_old','policy'}：
+        expired/must_change 表示旧密码已失效，应引导走"忘记密码"短信重置。"""
+        if not LDAP3_AVAILABLE:
+            return False, 'ldap3 库不可用', None
+        try:
+            servers = LdapService.get_ldap_servers({
+                'ldap_hosts': domain.ldap_hosts or domain.ldap_host,
+                'ldap_host': domain.ldap_host,
+                'ldap_port': domain.ldap_port,
+                'ldaps_port': domain.ldaps_port,
+                'use_ssl': domain.use_ssl,
+                'base_dn': domain.base_dn,
+            })
+            if not servers:
+                return False, '未配置 LDAP 服务器', None
+            from ldap3.extend.microsoft.modifyPassword import ad_modify_password
+            last_msg = '密码修改失败'
+            for protocol, host, port in servers:
+                server_url = f"{protocol}://{host}:{port}"
+                server = Server(server_url, get_info=ALL, tls=build_tls_context(), connect_timeout=10)
+                conn = None
+                try:
+                    conn = Connection(server, user=user_dn, password=old_password,
+                                      authentication=SIMPLE, auto_bind=False, receive_timeout=30)
+                    conn.open()
+                    if protocol == 'ldap':
+                        if not conn.start_tls():
+                            raise LDAPException('STARTTLS 失败（域控可能未安装证书），result=%s' % conn.result)
+                    if not conn.bind():
+                        # 绑定失败：解析 AD 子错误码（在 result 的 message/description 里）
+                        m = '%s %s' % (conn.result.get('message', ''), conn.result.get('description', ''))
+                        if 'data 532' in m:
+                            return False, '密码已过期，无法用旧密码修改，请使用"忘记密码"短信重置', 'expired'
+                        if 'data 773' in m:
+                            return False, '密码已被管理员标记为"下次登录必须修改"，请使用"忘记密码"短信重置', 'must_change'
+                        # 其余（密码错/账号问题）统一模糊提示，防枚举
+                        return False, '账号或当前密码不正确', 'wrong_old'
+                    ok = ad_modify_password(conn, user_dn, new_password, old_password=old_password)
+                    if ok:
+                        conn.unbind()
+                        return True, '密码修改成功', None
+                    m = str(conn.result.get('message', ''))
+                    if '0000052D' in m or 'WILL_NOT_PERFORM' in m:
+                        return False, ('新密码不符合域控密码策略（可能与历史密码重复、不满足复杂度、'
+                                       '或未到最短修改间隔），请换一个'), 'policy'
+                    return False, '密码修改失败：%s' % m, None
+                except Exception as e:
+                    last_msg = '密码修改失败：%s' % str(e)[:120]
+                    continue
+                finally:
+                    if conn:
+                        try:
+                            conn.unbind()
+                        except Exception:
+                            pass
+            return False, last_msg, None
+        except Exception as e:
+            return False, '密码修改失败：%s' % str(e)[:120], None
+
+    @staticmethod
+    def password_expiry_list(domain):
+        """读取全部启用账号的密码到期信息。返回 (rows, domain_max_age_days)。
+        rows 按剩余天数升序：{account,name,email,days_left,status}
+        status ∈ expired(已过期)/must_change(下次登录强制改)/soon(≤14天)/warn(≤30天)/ok/never(永不过期)。
+        pwdLastSet 为 AD 大整数（1601 起算的 100ns tick，UTC），全程按 tick 数值计算避免时区问题。"""
+        if not LDAP3_AVAILABLE:
+            return [], None
+        try:
+            bind_password = secret_decrypt(domain.admin_password)
+        except RuntimeError as e:
+            print(f'[到期名单] {e}')
+            return [], None
+        servers = LdapService.get_ldap_servers({
+            'ldap_hosts': domain.ldap_hosts or domain.ldap_host,
+            'ldap_host': domain.ldap_host,
+            'ldap_port': domain.ldap_port,
+            'ldaps_port': domain.ldaps_port,
+            'use_ssl': domain.use_ssl,
+        })
+        if not servers:
+            return [], None
+
+        def _ticks_to_dt(ticks):
+            # 1601-01-01 起的 100ns → 本地日期字符串（仅展示用）
+            try:
+                from datetime import datetime, timedelta
+                return (datetime(1601, 1, 1) + timedelta(seconds=ticks / 1e7)).strftime('%Y-%m-%d')
+            except Exception:
+                return ''
+
+        import time
+        for protocol, host, port in servers:
+            server_url = f"{protocol}://{host}:{port}"
+            server = Server(server_url, get_info=ALL, tls=build_tls_context(), connect_timeout=10)
+            conn = None
+            try:
+                conn = Connection(server, user=domain.admin_dn, password=bind_password,
+                                  authentication=SIMPLE, auto_bind=False, receive_timeout=30)
+                conn.open()
+                if protocol == 'ldap':
+                    if not conn.start_tls():
+                        raise LDAPException('STARTTLS 失败，result=%s' % conn.result)
+                conn.bind()
+                if not conn.bound:
+                    raise LDAPException('绑定失败：%s' % conn.result)
+                # 域策略 maxPwdAge（负数 tick；0/缺失=永不过期）
+                max_age_days = None
+                conn.search(search_base=domain.base_dn, search_filter='(objectClass=domain)',
+                            search_scope='BASE', attributes=['maxPwdAge'])
+                if conn.entries:
+                    raw = conn.entries[0].maxPwdAge.value
+                    try:
+                        raw = int(raw)
+                    except (TypeError, ValueError):
+                        raw = 0
+                    if raw < 0:
+                        max_age_days = round(-raw / 86400e7)  # 100ns → 天
+                # 全量启用用户
+                conn.search(search_base=domain.base_dn,
+                            search_filter='(&(objectClass=user)(objectCategory=person))',
+                            search_scope=SUBTREE,
+                            attributes=['sAMAccountName', 'displayName', 'mail',
+                                        'pwdLastSet', 'userAccountControl'])
+                now_ticks = (time.time() + 11644473600) * 1e7  # unix epoch → 1601 epoch
+                rows = []
+                for e in conn.entries:
+                    try:
+                        uac = int(e.userAccountControl.value or 0)
+                    except Exception:
+                        uac = 0
+                    if uac & 0x2:  # 禁用
+                        continue
+                    try:
+                        pls = int(e.pwdLastSet.value or 0)
+                    except Exception:
+                        pls = 0
+                    if uac & 0x10000 or max_age_days is None:
+                        status, days = 'never', None
+                    elif pls == 0:
+                        status, days = 'must_change', None
+                    else:
+                        days = round((pls + (-max_age_days * 86400e7) - now_ticks) / 86400e7)
+                        if days < 0:
+                            status = 'expired'
+                        elif days <= 14:
+                            status = 'soon'
+                        elif days <= 30:
+                            status = 'warn'
+                        else:
+                            status = 'ok'
+                    rows.append({
+                        'account': str(e.sAMAccountName.value or ''),
+                        'name': str(e.displayName.value or ''),
+                        'email': str(e.mail.value or ''),
+                        'days_left': days,
+                        'last_set': _ticks_to_dt(pls) if pls > 0 else '',
+                        'status': status,
+                    })
+                rows.sort(key=lambda r: (r['days_left'] is None, r['days_left'] if r['days_left'] is not None else 0))
+                return rows, max_age_days
+            except Exception as e:
+                print(f'[到期名单] 服务器 {host}:{port} 失败，尝试下一台：{str(e)[:120]}')
+                continue
+            finally:
+                if conn:
+                    try:
+                        conn.unbind()
+                    except Exception:
+                        pass
+        return [], None
+
+    @staticmethod
     def verify_user_bind(domain, user_dn, password):
         """用员工 DN + 密码做 LDAP 绑定，验证账号密码是否正确。返回 (ok, message)。"""
         if not LDAP3_AVAILABLE:
